@@ -1,0 +1,753 @@
+package results;
+
+import inventory.BaseStockItem;
+import inventory.CostData;
+import inventory.QRItem;
+import inventory.SKU;
+import inventory.SKUFactory;
+import java.util.Arrays;
+import java.util.LinkedList;
+import java.util.Queue;
+import javax.ejb.Stateless;
+import javax.jws.WebMethod;
+import javax.jws.WebParam;
+import javax.jws.WebService;
+import jsl.utilities.distributions.LossFunctionDistributionIfc;
+import ltd.LTDModel;
+import ltd.LTDModelData;
+import ltd.LTDModelFactory;
+import optimization.BaseStockMethods;
+import optimization.BaseStockResults;
+import optimization.HybridQRUnconstrained;
+import optimization.NonConverganceException;
+import optimization.OptimizationParameters;
+import optimization.OptimizationResults;
+import optimization.QRResults;
+import optimization.RoslingContinuous;
+import optimization.constrained.AgrawalSeshadriDiscrete;
+import policy.PolicyData;
+import simulation.InventorySimulation;
+import simulation.SimulationData;
+import simulation.SimulationFactory;
+
+/**
+ * Web service methods. Maybe it'd be wise to break them up? Can you have more
+ * than 1 WS in same project?
+ *
+ * @author brightj
+ */
+@WebService(serviceName = "InvWS")
+@Stateless()
+public class InvWS {
+
+    LTDModelFactory ltdFactory = LTDModelFactory.getInstance();
+    SKUFactory productFactory = SKUFactory.getInstance();
+    HybridQRUnconstrained unconstrainedQRSolver = new HybridQRUnconstrained("HUD");
+    BaseStockMethods baseStockSolver = new BaseStockMethods();
+    AgrawalSeshadriDiscrete constrainedQRSolver = new AgrawalSeshadriDiscrete();
+    RoslingContinuous roslingSolver = new RoslingContinuous("RC");
+
+    public void isWellFormedLTDModel(LTDModelData ltd) throws IllegalArgumentException {
+        //checkAndFixLTDModelData -- throw error or return valid LTDModelData class.
+        //Change this to fix if null or "default" to valid
+        if (ltd.rule == null) {
+            throw new IllegalArgumentException("rule: missing and must be supplied.");
+        }
+        try {
+            LTDModelFactory.Rules.valueOf(ltd.rule.toUpperCase());
+        } catch (IllegalArgumentException ex) {
+            String s = "rule: Unrecognized rule name. You supplied " + ltd.rule + ".";
+            throw new IllegalArgumentException(s);
+        }
+
+        if (ltd.rule.toUpperCase().startsWith("Z") && (Double) ltd.p0 == null) {
+            throw new IllegalArgumentException("p0: Missing but the rule ("
+                    + ltd.rule + ") requires it.");
+        }
+        Queue<String> fields = new LinkedList<String>(Arrays.asList("demandMean", "demandVariance", "leadtimeMean", "leadtimeVariance"));
+        Queue<Double> parameters = new LinkedList<Double>(Arrays.asList(ltd.demandMean, ltd.demandVariance, ltd.leadtimeMean, ltd.leadtimeVariance));
+        for (Double value : parameters) {
+            String field = fields.remove();
+            if (value == null) {
+                throw new IllegalArgumentException(field + ": is missing and must be supplied.");
+            } else {
+                if (value < 0.0) {
+                    String s = field + ": Must not be negative. Input is " + value + ".";
+                    throw new IllegalArgumentException(s);
+                }
+            }
+        }
+    }
+
+//    public void isWellFormedPolicyData(PolicyData policy) throws IllegalArgumentException {
+//        try {
+//            double r = policy.reorderPoint + 1 - 1;
+//        } catch (NullPointerException e){
+//            String s = "Illegal "
+//        }
+//    }
+    public Results getResults(LTDModelData ltdData,
+            String policyName,
+            PolicyData policyData,
+            CostData costData) throws IllegalArgumentException {
+        isWellFormedLTDModel(ltdData);
+        LTDModel ltd = ltdFactory.ltdModel(ltdData);
+        SKU inventoryItem = productFactory.create(ltd, policyData, costData);
+        return inventoryItem.getPerformance();
+    }
+
+    @WebMethod(operationName = "runSimulation")
+    public SimulationResults runSimulation(
+            @WebParam(name = "simulation") SimulationData simData,
+            @WebParam(name = "ltd") LTDModelData ltdData,
+            @WebParam(name = "policy") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData) throws IllegalArgumentException {
+        LTDModel ltd = ltdFactory.ltdModel(ltdData);
+        InventorySimulation sim = SimulationFactory.getInstance().setUpSimulation(ltd, policyData, costData, simData);
+        sim.runSimulation();
+        return (SimulationResults) sim.getPerformance();
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getPerformance")
+    public Results getPerformance(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData) throws IllegalArgumentException {
+        return (getResults(ltdData, policyData.policyName, policyData, costData));
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getQRPerformanceSimple")
+    public Results getQRPerformanceSimple(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        return (getResults(ltdData, "QR", policyData, costData));
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getQRPerformance")
+    public Results getQRPerformance(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "costData") CostData costData,
+            @WebParam(name = "reorderPoint") double r,
+            @WebParam(name = "reorderQuantity") double q)
+            throws IllegalArgumentException {
+        PolicyData policyData = new PolicyData(r, q);
+        return (getResults(ltdData, "QR", policyData, costData));
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getBaseStockPerformanceSimple")
+    public Results getBaseStockPerformanceSimple(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        return (getResults(ltdData, "S", policyData, costData));
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getBaseStockPerformance")
+    public Results getBaseStockPerformance(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "costData") CostData costData,
+            @WebParam(name = "baseStockLevel") double s)
+            throws IllegalArgumentException {
+        PolicyData policyData = new PolicyData(s - 1);
+        return (getResults(ltdData, "S", policyData, costData));
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedHoldingCost")
+    public double getExpectedHoldingCost(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.holdingCost;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedOrderingCost")
+    public double getExpectedOrderingCost(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.orderCost;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedBackorderCost")
+    public double getExpectedBackorderCost(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.backorderCost;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedCycleStockCost")
+    public double getExpectedCycleStockCost(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.cycleStockCost;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedCycleStockValue")
+    public double getExpectedCycleStockValue(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.cycleStockValue;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedSafetyStockCost")
+    public double getExpectedSafetyStockCost(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.safetyStockCost;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedSafetyStockValue")
+    public double getExpectedSafetyStockValue(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.safetyStockValue;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedPurchasingCost")
+    public double getExpectedPurchasingCost(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.purchasingCost;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedInventoryValue")
+    public double getExpectedInventoryValue(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.inventoryValue;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedTotalCost")
+    public double getExpectedTotalCost(@WebParam(name = "ltdData") LTDModelData ltdData,
+            @WebParam(name = "policyData") PolicyData policyData,
+            @WebParam(name = "costData") CostData costData)
+            throws IllegalArgumentException {
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.totalCost;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getLTDMean")
+    public double getLTDMean(@WebParam(name = "demandMean") double demandMean,
+            @WebParam(name = "demandVariance") double demandVariance,
+            @WebParam(name = "leadTimeMean") double leadTimeMean,
+            @WebParam(name = "leadTimeVariance") double leadTimeVariance)
+            throws IllegalArgumentException {
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        LTDModelData ltd = new LTDModelData("normal", demandMean, demandVariance, leadTimeMean, leadTimeVariance);
+        return ltdFactory.getLTDMean(ltd);
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getLTDVariance")
+    public double getLTDVariance(@WebParam(name = "demandMean") double demandMean,
+            @WebParam(name = "demandVariance") double demandVariance,
+            @WebParam(name = "leadTimeMean") double leadTimeMean,
+            @WebParam(name = "leadTimeVariance") double leadTimeVariance)
+            throws IllegalArgumentException {
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        LTDModelData ltd = new LTDModelData("normal", demandMean, demandVariance, leadTimeMean, leadTimeVariance);
+        return ltdFactory.getLTDVariance(ltd);
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getLTDInformation")
+    public String getLTDInformation(@WebParam(name = "ltd") LTDModelData ltd)
+            throws IllegalArgumentException {
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        LTDModel model = ltdFactory.ltdModel(ltd);
+        return model.toString();
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "complementaryCDF")
+    public double complementaryCDF(@WebParam(name = "ltd") LTDModelData ltd,
+            @WebParam(name = "demandDuringLeadtime") double x)
+            throws IllegalArgumentException {
+        LossFunctionDistributionIfc d = ltdFactory.ltdModel(ltd);
+        return d.complementaryCDF(x);
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "cdf")
+    public double cdf(@WebParam(name = "ltd") LTDModelData ltd,
+            @WebParam(name = "demandDuringLeadtime") double x)
+            throws IllegalArgumentException {
+        LossFunctionDistributionIfc d = ltdFactory.ltdModel(ltd);
+        return d.cdf(x);
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "firstOrderLossFunction")
+    public double firstOrderLossFunction(@WebParam(name = "ltd") LTDModelData ltd,
+            @WebParam(name = "demandDuringLeadtime") double x)
+            throws IllegalArgumentException {
+        LossFunctionDistributionIfc d = ltdFactory.ltdModel(ltd);
+        return d.firstOrderLossFunction(x);
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "secondOrderLossFunction")
+    public double secondOrderLossFunction(@WebParam(name = "ltd") LTDModelData ltd,
+            @WebParam(name = "demandDuringLeadtime") double x)
+            throws IllegalArgumentException {
+        LossFunctionDistributionIfc d = ltdFactory.ltdModel(ltd);
+        return d.secondOrderLossFunction(x);
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedAmountBackordered")
+    public double getExpectedAmountBackordered(LTDModelData ltdData, PolicyData policyData, CostData costData)
+            throws IllegalArgumentException {
+        if (productFactory == null) {
+            productFactory = SKUFactory.getInstance();
+        }
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.waitTime;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedInventoryOnHand")
+    public double getExpectedInventoryOnHand(LTDModelData ltdData, PolicyData policyData, CostData costData)
+            throws IllegalArgumentException {
+        if (productFactory == null) {
+            productFactory = SKUFactory.getInstance();
+        }
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.inventoryOnHand;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedReadyRate")
+    public double getExpectedReadyRate(LTDModelData ltdData, PolicyData policyData, CostData costData)
+            throws IllegalArgumentException {
+        if (productFactory == null) {
+            productFactory = SKUFactory.getInstance();
+        }
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.readyRate;
+    }
+
+    /**
+     * Web service operation
+     */
+    @WebMethod(operationName = "getExpectedOrderSize")
+    public double getExpectedOrderSize(LTDModelData ltdData, PolicyData policyData, CostData costData)
+            throws IllegalArgumentException {
+        if (productFactory == null) {
+            productFactory = SKUFactory.getInstance();
+        }
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.orderSize;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getExpectedSafetyStock")
+    public double getExpectedSafetyStock(LTDModelData ltdData, PolicyData policyData, CostData costData)
+            throws IllegalArgumentException {
+        if (productFactory == null) {
+            productFactory = SKUFactory.getInstance();
+        }
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.safetyStock;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getProbNoStockoutDuringLeadtime")
+    public double getProbNoStockoutDuringLeadtime(LTDModelData ltdData, PolicyData policyData, CostData costData)
+            throws IllegalArgumentException {
+        if (productFactory == null) {
+            productFactory = SKUFactory.getInstance();
+        }
+        if (ltdFactory == null) {
+            ltdFactory = LTDModelFactory.getInstance();
+        }
+        Results results = getPerformance(ltdData, policyData, costData);
+        return results.probNoLeadtimeStockouts;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getProbabilityNoInventory")
+    public double getProbabilityNoInventory(LTDModelData ltdData, PolicyData policyData)
+            throws IllegalArgumentException {
+        Results results = getResults(ltdData, policyData.policyName, policyData, new CostData());
+        return results.probNoInventory;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getExpectedOrderFrequency")
+    public double getExpectedOrderFrequency(LTDModelData ltdData, PolicyData policyData)
+            throws IllegalArgumentException {
+        Results results = getResults(ltdData, policyData.policyName, policyData, new CostData());
+        return results.orderFrequency;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getExpectedBackorderWaitTime")
+    public double getExpectedBackorderWaitTime(LTDModelData ltdData, PolicyData policyData)
+            throws IllegalArgumentException {
+        Results results = getResults(ltdData, policyData.policyName, policyData, new CostData());
+        return results.waitTime;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getExpectedStockoutFrequency")
+    public double getExpectedStockoutFrequency(LTDModelData ltdData, PolicyData policyData)
+            throws IllegalArgumentException {
+        Results results = getResults(ltdData, policyData.policyName, policyData, new CostData());
+        return results.stockoutFrequency;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getExpectedTimeBetweenOrders")
+    public double getExpectedTimeBetweenOrders(LTDModelData ltdData, PolicyData policyData)
+            throws IllegalArgumentException {
+        Results results = getResults(ltdData, policyData.policyName, policyData, new CostData());
+        return results.timeBetweenOrders;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getExpectedCycleStock")
+    public double getExpectedCycleStock(LTDModelData ltdData, PolicyData policyData)
+            throws IllegalArgumentException {
+        Results results = getResults(ltdData, policyData.policyName, policyData, new CostData());
+        return results.cycleStock;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getExpectedTimeBetweenStockouts")
+    public double getExpectedTimeBetweenStockouts(LTDModelData ltdData, PolicyData policyData)
+            throws IllegalArgumentException {
+        Results results = getResults(ltdData, policyData.policyName, policyData, new CostData());
+        return results.timeBetweenStockouts;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param policyData
+     * @return
+     * @throws IllegalArgumentException
+     */
+    @WebMethod(operationName = "getExpectedNetInventory")
+    public double getExpectedNetInventory(LTDModelData ltdData, PolicyData policyData)
+            throws IllegalArgumentException {
+        Results results = getResults(ltdData, policyData.policyName, policyData, new CostData());
+        return results.netInventory;
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param costData
+     * @return
+     * @throws NonConverganceException
+     */
+    @WebMethod(operationName = "optimizeQRPolicy")
+    public OptimalResults optimizeQRPolicy(@WebParam(name = "ltdData") LTDModelData ltdData, @WebParam(name = "costData") CostData costData) throws NonConverganceException {
+        isWellFormedLTDModel(ltdData);
+        LTDModel ltd = ltdFactory.ltdModel(ltdData);
+        QRItem inventoryItem = (QRItem) productFactory.create(ltd, new PolicyData(), costData);
+        QRResults results;
+        if (ltd.getContinuityCorrection() > 0.5) {
+            long setup = unconstrainedQRSolver.initialize(inventoryItem);
+            long time = System.nanoTime();
+            results = unconstrainedQRSolver.optimize();
+            time = System.nanoTime() - time;
+            results.setInitializationTime(setup);
+            results.setSolveTime(time);
+        } else {
+            long setup = roslingSolver.initialize(inventoryItem);
+            long time = System.nanoTime();
+            results = roslingSolver.optimize();
+            time = System.nanoTime() - time;
+            results.setInitializationTime(setup);
+            results.setSolveTime(time);
+        }
+        return new OptimalResults(results);
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param policyType
+     * @param ltdData
+     * @param costData
+     * @param controlParams
+     * @return
+     * @throws NonConverganceException
+     */
+    @WebMethod(operationName = "optimizePolicy")
+    public OptimalResults optimizePolicy(@WebParam(name = "policyType") String policyType, @WebParam(name = "ltdData") LTDModelData ltdData, @WebParam(name = "costData") CostData costData, @WebParam(name = "controlParams") OptimizationParameters controlParams) throws NonConverganceException {
+        if (policyType.equalsIgnoreCase("S")) {
+            return optimizeBaseStockPolicy(ltdData, costData);
+        } else {
+            unconstrainedQRSolver.setAlgorithmParameters(controlParams);
+            roslingSolver.setAlgorithmParameters(controlParams);
+            OptimalResults results = optimizeQRPolicy(ltdData, costData);
+            unconstrainedQRSolver.resetAlgorithmParameters();
+            roslingSolver.resetAlgorithmParameters();
+            return results;
+        }
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param costData
+     * @return
+     * @throws NonConverganceException
+     */
+    @WebMethod(operationName = "optimizeBaseStockPolicy")
+    public OptimalResults optimizeBaseStockPolicy(@WebParam(name = "ltdData") LTDModelData ltdData, @WebParam(name = "costData") CostData costData) throws NonConverganceException {
+        isWellFormedLTDModel(ltdData);
+        LTDModel ltd = ltdFactory.ltdModel(ltdData);
+        BaseStockItem inventoryItem = (BaseStockItem) productFactory.create(ltd, new PolicyData(), costData);
+        long setup = baseStockSolver.initialize(inventoryItem);
+        long time = System.nanoTime();
+        BaseStockResults results = baseStockSolver.optimize();
+        time = System.nanoTime() - time;
+        results.setInitializationTime(setup);
+        results.setSolveTime(time);
+        return new OptimalResults(results);
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param costData
+     * @param serviceLevel
+     * @return
+     * @throws NonConverganceException
+     */
+    @WebMethod(operationName = "optimizeQRPolicyConstrained")
+    public OptimalResults optimizeQRPolicyConstrained(@WebParam(name = "ltdData") LTDModelData ltdData, @WebParam(name = "costData") CostData costData, @WebParam(name = "serviceLevel") double serviceLevel) throws NonConverganceException {
+        isWellFormedLTDModel(ltdData);
+        LTDModel ltd = ltdFactory.ltdModel(ltdData);
+        QRItem inventoryItem = (QRItem) productFactory.create(ltd, new PolicyData(), costData);
+        if (inventoryItem.criticalRatio() >= serviceLevel) {
+            return optimizeQRPolicy(ltdData, costData);
+        } else {
+            long setup = constrainedQRSolver.initialize(inventoryItem);
+            long time = System.nanoTime();
+            OptimizationResults results = constrainedQRSolver.optimize(serviceLevel);
+            time = System.nanoTime() - time;
+            results.setInitializationTime(setup);
+            results.setSolveTime(time);
+            return new OptimalResults(results);
+        }
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param policyType
+     * @param ltdData
+     * @param costData
+     * @param controlParams
+     * @param serviceLevel
+     * @return
+     * @throws NonConverganceException
+     */
+    @WebMethod(operationName = "optimizePolicyConstrained")
+    public OptimalResults optimizePolicyConstrained(@WebParam(name = "policyType") String policyType, @WebParam(name = "ltdData") LTDModelData ltdData, @WebParam(name = "costData") CostData costData, @WebParam(name = "controlParams") OptimizationParameters controlParams, @WebParam(name = "serviceLevel") double serviceLevel) throws NonConverganceException {
+        if (policyType.equalsIgnoreCase("S")) {
+            return optimizeBaseStockPolicyConstrained(ltdData, costData, serviceLevel);
+        } else {
+            constrainedQRSolver.setTolerance(controlParams.tolerance);
+            OptimalResults results = optimizeQRPolicyConstrained(ltdData, costData, serviceLevel);
+            constrainedQRSolver.setTolerance(AgrawalSeshadriDiscrete.DEFAULT_TOLERANCE);
+            return results;
+        }
+    }
+
+    /**
+     * Web service operation
+     *
+     * @param ltdData
+     * @param costData
+     * @param serviceLevel
+     * @return
+     * @throws NonConverganceException
+     */
+    @WebMethod(operationName = "optimizeBaseStockPolicyConstrained")
+    public OptimalResults optimizeBaseStockPolicyConstrained(@WebParam(name = "ltdData") LTDModelData ltdData, @WebParam(name = "costData") CostData costData, @WebParam(name = "serviceLevel") double serviceLevel) throws NonConverganceException {
+        isWellFormedLTDModel(ltdData);
+        LTDModel ltd = ltdFactory.ltdModel(ltdData);
+        BaseStockItem inventoryItem = (BaseStockItem) productFactory.create(ltd, new PolicyData(), costData);
+        long setup = baseStockSolver.initialize(inventoryItem);
+        long time = System.nanoTime();
+        BaseStockResults results = baseStockSolver.optimize(serviceLevel);
+        time = System.nanoTime() - time;
+        results.setInitializationTime(setup);
+        results.setSolveTime(time);
+        return new OptimalResults(results);
+    }
+}
